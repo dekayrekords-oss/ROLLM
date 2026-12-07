@@ -40,6 +40,11 @@ def main() -> None:
 
     sub.add_parser("evolve", help="Run NVIDIA Eureka-inspired simulation skill evolution")
     sub.add_parser("safety-test", help="Stress-test the 6-layer MovementSafetyGuard (CBF + E-STOP)")
+    p_toto = sub.add_parser("toto-serve", help="Launch Toto Jetson Orin :8448 Bridge + ROLLM")
+    p_toto.add_argument("--host", default="0.0.0.0")
+    p_toto.add_argument("--port", type=int, default=8448)
+    p_toto.add_argument("--orin-ram", type=int, default=16, help="Jetson Orin RAM in GB (8, 16, or 64)")
+    p_toto.add_argument("--mode", default="SHADOW", choices=["LEGACY", "SHADOW", "NEURAL"])
     sub.add_parser("demo", help="Run full end-to-end verification showcase in terminal")
 
     args = parser.parse_args()
@@ -49,6 +54,13 @@ def main() -> None:
         run_cli_chat()
     elif cmd == "serve":
         app = create_app()
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    elif cmd == "toto-serve":
+        from rollm.toto import NeuralMode, TotoHardwareConfig, TotoOrinRuntime, create_toto_app
+
+        hw = TotoHardwareConfig(orin_port=args.port, orin_ram_gb=args.orin_ram)
+        rt = TotoOrinRuntime(hw_cfg=hw, initial_mode=NeuralMode(args.mode))
+        app = create_toto_app(runtime=rt)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     elif cmd == "pretrain":
         eng = ROLLMChatbotEngine()

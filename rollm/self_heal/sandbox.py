@@ -121,7 +121,7 @@ class IsolatedSandbox:
                 non_recursive = [
                     str(p.relative_to(tmp_root))
                     for p in sorted((tmp_root / "tests").glob("test_*.py"))
-                    if p.name not in ("test_chatbot_api.py", "test_self_healing.py")
+                    if p.name not in ("test_chatbot_api.py", "test_self_healing.py", "test_toto_integration.py")
                 ]
                 existing_targets = non_recursive
 

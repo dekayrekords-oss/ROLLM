@@ -89,10 +89,31 @@ python3 -m rollm chat
 
 # Or run an end-to-end terminal showcase (VLA + Vision + Self-Heal + EWC-LoRA)
 python3 -m rollm demo
+
+# Launch the Toto Jetson Orin :8448 Bridge (SHADOW mode default, V14 STS3250 + VL53L5CX 8x8 ToF)
+python3 -m rollm toto-serve --port 8448 --orin-ram 64 --mode SHADOW
 ```
 
-### Optional External Coding LLM Hook
-For open-ended code repairs beyond ROLLM's built-in AST & robotics repair synthesizers, configure any OpenAI-compatible endpoint:
+### Toto Robot Integration (`rollm/toto/`) & Qwen 4 / Qwen 3.5 Edge Profiles
+ROLLM includes a drop-in Jetson Orin `:8448` adapter matching `TotoRobotBridge.kt` (`/api/meowmba/speech`, `/api/meowmba/telemetry`, `/api/meowmba/intent`, `/api/meowmba/control`, `/api/meowmba/control/stop`, `/api/toto/rollm/sleep-train`), a **10-layer `TotoSafetyGuard`** (Wheel Tether, VL53L5CX 8×8 ToF CBF & cliff E-STOP, SPRacingF3 IMU tip guard, `screen_guard`/lease interlock, V14 `STS3250` `-165°..+5°` & auto-park `[0, 0, 25, 5, 0, 90]`), and `LEGACY → SHADOW → NEURAL` rollout arbitration.
+
+| Toto Hardware Tier | Recommended System 2 LLM (`TOTO_LLM_MODEL`) | Quant / VRAM | Motor Loop Impact |
+| :--- | :--- | :--- | :--- |
+| **Jetson AGX Orin 64GB / Thor** | **`Qwen/Qwen4-35B-A3B`** (`reasoning_effort="off"`/`"low"`) | Q4_K_M (~26 GB) | **None** — decoupled `< 0.5 ms` `TotoMotionModel` |
+| **Jetson Orin NX 16GB** | **`Qwen/Qwen3.5-9B`** | W4A16 (~6.5 GB) | **None** (Qwen4-35B-A3B would OOM on 16GB) |
+| **Jetson Orin Nano 8GB** | **`Qwen/Qwen3.5-4B`** or **`Cosmos-Reason2-2B`** | W4A16 (~3.2 GB) | **None** |
+| **MagSafe iPhone (Offline)** | **`Qwen/Qwen3.5-0.8B`** (upgrade over Qwen3-0.6B) | Q4_K_M (~1.2 GB) | On-device fallback |
+
+### Optional External Coding / System 2 LLM Hooks
+Point Toto's System 2 speech lane at a local `llama.cpp` (`>= b12969` for Qwen 4), `vLLM`, or `Ollama` server on Orin:
+
+```bash
+export TOTO_LLM_URL="http://127.0.0.1:8000/v1/chat/completions"
+export TOTO_LLM_MODEL="Qwen/Qwen4-35B-A3B"
+export TOTO_LLM_REASONING_EFFORT="off"
+```
+
+For open-ended code repairs beyond ROLLM's built-in AST & robotics repair synthesizers:
 
 ```bash
 export ROLLM_EXTERNAL_LLM_URL="https://api.openai.com/v1/chat/completions"
