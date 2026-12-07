@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ROLLM — Self-Healing Robotics LLM &amp; Vision Workbench</title>
+  <meta name="description" content="ROLLM Dual-System Vision-Language-Action Robotics Chatbot with EWC-LoRA continual weight improvement, sandboxed self-healing code, and NVIDIA GR00T/Cosmos/NITROS architecture." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">R</div>
+      <div class="brand-copy">
+        <h1>ROLLM</h1>
+        <p class="subtitle">Dual-System Robotics VLA · Self-Healing Code · EWC-LoRA Continual Weights</p>
+      </div>
+    </div>
+    <div class="header-metrics" id="header-metrics">
+      <div class="metric-chip">
+        <span class="metric-label">Device</span>
+        <span class="metric-value mono" id="hdr-device">cpu</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">Weights</span>
+        <span class="metric-value mono" id="hdr-fingerprint">loading…</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">Version</span>
+        <span class="metric-value mono" id="hdr-version">v1</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">LoRA Δ</span>
+        <span class="metric-value mono" id="hdr-lora">0.000</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- Left Column: Conversational Robotics Chatbot -->
+    <section class="chat-panel" aria-label="Robotics Chatbot">
+      <div class="chat-messages" id="chat-messages" role="log" aria-live="polite">
+        <article class="msg msg-assistant">
+          <div class="msg-meta">
+            <span class="msg-author">ROLLM System 2 + System 1</span>
+            <span class="msg-tag">ready</span>
+          </div>
+          <div class="msg-body">
+            <p>Welcome to <strong>ROLLM</strong> — a Dual-System Vision-Language-Action robotics model modeled after <strong>NVIDIA Isaac GR00T</strong>, <strong>Cosmos</strong>, <strong>Isaac ROS NITROS</strong>, and <strong>Eureka</strong>.</p>
+            <p>Give natural-language robot commands, inspect live camera perception, trigger sandbox-verified self-healing code repair, evolve controller code in simulation, or rate responses to continually improve my LoRA &amp; Flow-Matching weights.</p>
+          </div>
+        </article>
+      </div>
+
+      <div class="quick-prompts" aria-label="Suggested robotics actions">
+        <button type="button" class="prompt-btn" data-prompt="pick up the red cube and place it in the green bin">Pick red cube → green bin</button>
+        <button type="button" class="prompt-btn" data-prompt="test safety guard against obstacle collision">Test CBF safety guard</button>
+        <button type="button" class="prompt-btn" data-prompt="inspect the camera frame and detect objects">Inspect camera vision</button>
+        <button type="button" class="prompt-btn" data-prompt="inject a demo bug and repair yourself automatically">Live self-heal demo</button>
+        <button type="button" class="prompt-btn" data-prompt="evolve the robot controller using Eureka">Eureka evolve controller</button>
+        <button type="button" class="prompt-btn" data-prompt="improve your weights now">Improve weights (EWC-LoRA)</button>
+        <button type="button" class="prompt-btn" data-prompt="How does ROLLM think like a human brain to make fast and safe movement decisions?">Brain &amp; Safety Architecture</button>
+      </div>
+
+      <form class="composer" id="chat-form">
+        <div class="composer-attachments" id="attachment-bar" hidden>
+          <span class="mono" id="attachment-name">camera.png</span>
+          <button type="button" class="text-btn" id="clear-attachment">Remove</button>
+        </div>
+        <div class="composer-row">
+          <label class="attach-btn" for="image-input" title="Attach RGB camera frame">
+            <span>Camera</span>
+            <input type="file" id="image-input" accept="image/*" hidden />
+          </label>
+          <input
+            type="text"
+            id="chat-input"
+            name="message"
+            placeholder="Command robot, ask about NVIDIA/ROS 2, or type 'teach: question => answer'…"
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="primary-btn" id="send-btn">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Right Column: Tabbed Engineering Inspector -->
+    <aside class="inspector-panel" aria-label="Robotics Telemetry and Controls">
+      <nav class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="robot" id="tab-robot">Robot &amp; Vision</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="weights" id="tab-weights">Weights &amp; LoRA</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="heal" id="tab-heal">Self-Heal &amp; OS</button>
+      </nav>
+
+      <!-- Tab 1: Live Robot Workspace & Vision Perception -->
+      <div class="tab-pane active" id="pane-robot" role="tabpanel">
+        <div class="pane-header">
+          <div>
+            <h2>Workspace &amp; Brain Guard</h2>
+            <p class="hint">Click anywhere on the map to navigate via instant ROS 2 Motion Model.</p>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="subtle-btn" id="toggle-occ-btn">Occupancy</button>
+            <button type="button" class="subtle-btn" id="reset-sim-btn">Reset</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="sim-canvas" width="420" height="420"></canvas>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-item">
+            <span class="stat-label">Robot Pose</span>
+            <span class="stat-val mono" id="sim-pose">(0.0, 0.0)</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Motion-ROS2 Loop</span>
+            <span class="stat-val mono" id="brain-hz">ready</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">CBF Guard</span>
+            <span class="stat-val mono" id="safety-summary">0 shielded · 0 E-stop</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Held / Delivered</span>
+            <span class="stat-val mono" id="sim-held">none · 0</span>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h3>FoundationPose / Perceptor Detections</h3>
+          <ul class="detection-list mono" id="detection-list"></ul>
+        </div>
+      </div>
+
+      <!-- Tab 2: Continual Weights & EWC-LoRA -->
+      <div class="tab-pane" id="pane-weights" role="tabpanel" hidden>
+        <div class="pane-header">
+          <div>
+            <h2>Continual Weight Evolution</h2>
+            <p class="hint">EWC-LoRA + Reward-Weighted SFT + Flow Matching + Canary Gate.</p>
+          </div>
+          <button type="button" class="primary-btn compact" id="improve-now-btn">Improve Now</button>
+        </div>
+
+        <div class="stat-grid">
+          <div class="stat-item">
+            <span class="stat-label">Total Params</span>
+            <span class="stat-val mono" id="w-total-params">—</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">LoRA Params</span>
+            <span class="stat-val mono" id="w-lora-params">—</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Replay Texts</span>
+            <span class="stat-val mono" id="w-replay-text">0</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Replay Trajs</span>
+            <span class="stat-val mono" id="w-replay-traj">0</span>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h3>Language Loss &amp; Action MSE Trend</h3>
+          <div class="chart-box" id="loss-chart"></div>
+        </div>
+
+        <div class="section-block">
+          <h3>Checkpoint Ledger</h3>
+          <div class="ledger-list" id="weight-ledger"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Self-Healing Code & NITROS ROS 2 Bus -->
+      <div class="tab-pane" id="pane-heal" role="tabpanel" hidden>
+        <div class="pane-header">
+          <div>
+            <h2>Self-Healing &amp; Eureka</h2>
+            <p class="hint">AST safety checks + isolated sandbox verification before any code edit.</p>
+          </div>
+        </div>
+
+        <div class="heal-controls">
+          <select id="fault-mode-select" aria-label="Demo fault mode">
+            <option value="inverted_steering">Fault: Inverted steering vector</option>
+            <option value="zero_division">Fault: ZeroDivisionError guard</option>
+            <option value="unclamped_velocity">Fault: Missing joint velocity clamp</option>
+          </select>
+          <div class="btn-group">
+            <button type="button" class="subtle-btn" id="diagnose-btn">Diagnose</button>
+            <button type="button" class="primary-btn compact" id="heal-demo-btn">Inject &amp; Heal</button>
+            <button type="button" class="subtle-btn" id="eureka-btn">Eureka Evolve</button>
+          </div>
+        </div>
+
+        <div class="section-block">
+          <h3>Repair &amp; Evolution Audit Log</h3>
+          <div class="ledger-list" id="heal-ledger"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="inline-head">
+            <h3>NITROS / ROS 2 Topic Bus</h3>
+            <span class="mono muted" id="ros-transport">NITROS-InProcess</span>
+          </div>
+          <table class="topic-table mono">
+            <thead>
+              <tr>
+                <th>Topic</th>
+                <th>Msgs</th>
+                <th>QoS</th>
+              </tr>
+            </thead>
+            <tbody id="topic-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
