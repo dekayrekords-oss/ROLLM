@@ -96,8 +96,11 @@ python3 -m rollm demo
 # Or launch manually with live ROS 2 rclpy + Feetech STS3250 serial bus
 python3 -m rollm toto-serve --port 8449 --orin-ram 8 --mode SHADOW --upstream-toto http://127.0.0.1:8448 --sts-port /dev/ttyUSB0 --enable-hardware
 
-# Distill TotoMotionModel from real ROS 2 rosbag2 (.db3), shadow logs (.jsonl), and LeRobot puppets (.json)
-python3 -m rollm toto-distill --input .rollm_state/toto_recordings /path/to/toto_rosbag.db3 --out-ts .rollm_state/toto_motion_orin_nano.pt
+# Distill TotoMotionModel from real binary-CDR ROS 2 rosbag2 (.db3 / .mcap), shadow logs (.jsonl), and LeRobot puppets (.json)
+python3 -m rollm toto-distill --input .rollm_state/toto_recordings /path/to/toto_bag.mcap --out-ts .rollm_state/toto_motion_orin_nano.pt
+
+# Install as an auto-starting Jetson Orin Nano 8GB systemd service (add --with-qwen35 to also run Qwen3.5-4B on :8000)
+sudo ./scripts/install_orin_nano_systemd.sh
 ```
 
 ### Toto Robot Integration (`rollm/toto/`) & Qwen 4 / Qwen 3.5 Edge Profiles

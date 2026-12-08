@@ -1,0 +1,26 @@
+[Unit]
+Description=Toto ROLLM Dual-System Sidecar & Movement Safety Bridge (Jetson Orin Nano 8GB)
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__TOTO_USER__
+Group=dialout
+WorkingDirectory=__ROLLM_DIR__
+EnvironmentFile=-/etc/default/toto-rollm
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__ROLLM_DIR__/scripts/orin_nano_8gb_launch.sh
+# Safe stop hook: send /api/meowmba/control/stop before exit so wheels stop cleanly
+ExecStopPost=-/usr/bin/curl -sf -X POST http://127.0.0.1:8449/api/meowmba/control/stop -m 2
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+# Orin Nano 8GB memory guardrails (keeps Ubuntu + ROS 2 + Qwen3.5-4B safe from OOM)
+MemoryHigh=1800M
+MemoryMax=2400M
+OOMScoreAdjust=100
+
+[Install]
+WantedBy=multi-user.target

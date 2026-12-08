@@ -1,0 +1,30 @@
+[Unit]
+Description=Toto Local System 2 LLM Server (Qwen3.5-4B Q4_K_M on Jetson Orin Nano 8GB)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__TOTO_USER__
+WorkingDirectory=__ROLLM_DIR__
+EnvironmentFile=-/etc/default/toto-rollm
+# Adjust llama-server binary path if installed outside /usr/local/bin
+ExecStart=/usr/local/bin/llama-server \
+  -hf Qwen/Qwen3.5-4B-GGUF:Q4_K_M \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --ctx-size 4096 \
+  --n-gpu-layers 99 \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --threads 4
+Restart=on-failure
+RestartSec=8
+
+# Hard 4.2GB cap so Qwen3.5-4B never starves ROLLM's <0.5ms motor loop or ROS 2
+MemoryHigh=3800M
+MemoryMax=4200M
+OOMScoreAdjust=300
+
+[Install]
+WantedBy=multi-user.target

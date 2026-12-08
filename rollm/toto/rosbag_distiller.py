@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
+from rollm.toto.cdr_decoder import decode_ros2_cdr_by_type, read_mcap_messages
 from rollm.toto.config import TotoHardwareConfig, V14_PRESETS_DEG
 from rollm.toto.toto_motion_model import (
     TotoMotionModel,
@@ -227,16 +228,21 @@ def load_lerobot_puppets(
     return samples
 
 
-def _try_decode_rosbag_payload(blob: bytes) -> Optional[Dict[str, Any]]:
-    """Decode JSON-serialized rosbag2 message blobs (or CDR-wrapped JSON strings)."""
+def _decode_bag_message(msg_type: str, blob: bytes) -> Optional[Dict[str, Any]]:
+    """Decode ROS 2 bag payloads: tries JSON first, then native OMG CDR v1 binary decoder."""
     if not blob:
         return None
-    # Direct UTF-8 JSON
-    try:
-        return json.loads(blob.decode("utf-8"))
-    except Exception:
-        pass
-    # CDR encapsulated JSON payload (e.g. std_msgs/String carrying JSON telemetry)
+    # 1. Direct UTF-8 JSON (fast path for shadow/custom JSON bags)
+    if blob[:1] == b"{":
+        try:
+            return json.loads(blob.decode("utf-8"))
+        except Exception:
+            pass
+    # 2. Native OMG CDR v1 binary decoder (standard ROS 2 Humble/Jazzy rosbag2)
+    cdr = decode_ros2_cdr_by_type(msg_type, blob)
+    if cdr is not None:
+        return cdr
+    # 3. CDR-encapsulated JSON fallback (e.g., std_msgs/String carrying JSON)
     start = blob.find(b"{")
     end = blob.rfind(b"}")
     if start != -1 and end > start:
@@ -247,33 +253,12 @@ def _try_decode_rosbag_payload(blob: bytes) -> Optional[Dict[str, Any]]:
     return None
 
 
-def load_rosbag2_sqlite(
-    db3_path: Path,
-    cfg: Optional[TotoHardwareConfig] = None,
-    max_sync_skew_ns: int = 150_000_000,  # 150 ms nearest-neighbor sync window
+def _align_topic_stream(
+    records: Sequence[Tuple[str, str, int, bytes]],
+    cfg: TotoHardwareConfig,
+    max_sync_skew_ns: int = 150_000_000,
 ) -> List[Tuple[List[float], List[float]]]:
-    """Read a ROS 2 `rosbag2` `.db3` SQLite recording directly and extract aligned training samples.
-
-    Synchronizes `/cmd_vel` + `/v14/joint_commands` action messages against nearest
-    `/toto/tof_8x8`, `/imu/data`, `/odom`, and `/v14/joint_states` sensor messages.
-    """
-    c = cfg or TotoHardwareConfig()
-    p = Path(db3_path)
-    if not p.exists():
-        return []
-
-    conn = sqlite3.connect(str(p))
-    try:
-        topics = {
-            int(tid): str(name)
-            for tid, name in conn.execute("SELECT id, name FROM topics").fetchall()
-        }
-        rows = conn.execute(
-            "SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp ASC"
-        ).fetchall()
-    finally:
-        conn.close()
-
+    """Synchronize `(topic_name, msg_type, timestamp_ns, blob)` stream into `(30D, 8D)` samples."""
     latest_tof: List[List[float]] = [[2.5] * 8 for _ in range(7)] + [[0.30] * 8]
     latest_tof_ts = -1
     latest_imu = {"tilt_deg": 0.0, "yaw_rate": 0.0}
@@ -283,9 +268,8 @@ def load_rosbag2_sqlite(
     latest_v14_delta = [0.0] * 6
     samples: List[Tuple[List[float], List[float]]] = []
 
-    for tid, ts, blob in rows:
-        tname = topics.get(int(tid), "")
-        msg = _try_decode_rosbag_payload(blob if isinstance(blob, (bytes, bytearray)) else bytes(blob))
+    for tname, mtype, ts, blob in records:
+        msg = _decode_bag_message(mtype, blob)
         if msg is None:
             continue
 
@@ -317,7 +301,6 @@ def load_rosbag2_sqlite(
                 latest_target_v14 = [float(x) for x in pos[:6]]
                 latest_v14_delta = [latest_target_v14[i] - latest_v14[i] for i in range(6)]
         elif "cmd_vel" in tname:
-            # Emit one aligned training sample on each /cmd_vel action tick
             if latest_tof_ts >= 0 and abs(int(ts) - latest_tof_ts) > max_sync_skew_ns:
                 continue
             vx = float(msg.get("linear_x", msg.get("vx", 0.0)))
@@ -336,19 +319,69 @@ def load_rosbag2_sqlite(
                 "tethered": False,
                 "mounted": True,
             }
-            samples.append(_row_to_sample(sample_row, c))
+            samples.append(_row_to_sample(sample_row, cfg))
 
     return samples
+
+
+def load_rosbag2_sqlite(
+    db3_path: Path,
+    cfg: Optional[TotoHardwareConfig] = None,
+    max_sync_skew_ns: int = 150_000_000,
+) -> List[Tuple[List[float], List[float]]]:
+    """Read a ROS 2 `rosbag2` `.db3` SQLite recording (native binary CDR or JSON)."""
+    c = cfg or TotoHardwareConfig()
+    p = Path(db3_path)
+    if not p.exists():
+        return []
+
+    conn = sqlite3.connect(str(p))
+    try:
+        topics = {
+            int(tid): (str(name), str(mtype))
+            for tid, name, mtype in conn.execute("SELECT id, name, type FROM topics").fetchall()
+        }
+        rows = conn.execute(
+            "SELECT topic_id, timestamp, data FROM messages ORDER BY timestamp ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    records: List[Tuple[str, str, int, bytes]] = []
+    for tid, ts, blob in rows:
+        tname, mtype = topics.get(int(tid), ("", ""))
+        raw = blob if isinstance(blob, (bytes, bytearray)) else bytes(blob)
+        records.append((tname, mtype, int(ts), raw))
+    return _align_topic_stream(records, cfg=c, max_sync_skew_ns=max_sync_skew_ns)
+
+
+def load_rosbag2_mcap(
+    mcap_path: Path,
+    cfg: Optional[TotoHardwareConfig] = None,
+    max_sync_skew_ns: int = 150_000_000,
+) -> List[Tuple[List[float], List[float]]]:
+    """Read a ROS 2 `rosbag2` `.mcap` recording (native binary CDR, zero external deps)."""
+    c = cfg or TotoHardwareConfig()
+    p = Path(mcap_path)
+    if not p.exists():
+        return []
+    records = read_mcap_messages(p.read_bytes())
+    return _align_topic_stream(records, cfg=c, max_sync_skew_ns=max_sync_skew_ns)
 
 
 def collect_real_samples_from_path(
     input_path: Path, cfg: Optional[TotoHardwareConfig] = None
 ) -> Dict[str, Any]:
-    """Auto-detect and ingest `.db3` rosbag2, `.jsonl` shadow logs, or LeRobot `.json` puppets."""
+    """Auto-detect and ingest `.db3`, `.mcap`, `.jsonl` shadow logs, or LeRobot `.json` puppets."""
     c = cfg or TotoHardwareConfig()
     p = Path(input_path)
     samples: List[Tuple[List[float], List[float]]] = []
-    sources: Dict[str, int] = {"rosbag2_db3": 0, "shadow_jsonl": 0, "lerobot_puppet": 0}
+    sources: Dict[str, int] = {
+        "rosbag2_db3": 0,
+        "rosbag2_mcap": 0,
+        "shadow_jsonl": 0,
+        "lerobot_puppet": 0,
+    }
 
     files = [p] if p.is_file() else sorted(p.rglob("*")) if p.is_dir() else []
     for f in files:
@@ -359,6 +392,10 @@ def collect_real_samples_from_path(
             s = load_rosbag2_sqlite(f, cfg=c)
             samples.extend(s)
             sources["rosbag2_db3"] += len(s)
+        elif suf == ".mcap":
+            s = load_rosbag2_mcap(f, cfg=c)
+            samples.extend(s)
+            sources["rosbag2_mcap"] += len(s)
         elif suf == ".jsonl":
             s = load_shadow_jsonl(f, cfg=c)
             samples.extend(s)
@@ -380,14 +417,15 @@ def distill_toto_from_real_data(
     export_torchscript_path: Optional[Path] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Distill real Toto recordings (`rosbag2` + `shadow_log` + `puppet_record`) + safety anchors into `TotoMotionModel`.
-
-    Mixing `safety_anchor_samples` guarantees Toto retains VL53L5CX cliff-stop and
-    CBF obstacle-avoidance reflexes even if real recordings mostly drove in open hallways.
-    """
+    """Distill real Toto recordings (`rosbag2` .db3/.mcap + `shadow_log` + `puppet_record`) + safety anchors."""
     c = cfg or TotoHardwareConfig()
     real_samples: List[Tuple[List[float], List[float]]] = []
-    source_totals: Dict[str, int] = {"rosbag2_db3": 0, "shadow_jsonl": 0, "lerobot_puppet": 0}
+    source_totals: Dict[str, int] = {
+        "rosbag2_db3": 0,
+        "rosbag2_mcap": 0,
+        "shadow_jsonl": 0,
+        "lerobot_puppet": 0,
+    }
 
     for path in input_paths:
         res = collect_real_samples_from_path(Path(path), cfg=c)

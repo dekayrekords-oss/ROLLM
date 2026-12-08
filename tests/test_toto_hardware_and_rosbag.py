@@ -205,3 +205,86 @@ def test_toto_bridge_hardware_status_shadow_log_and_distill_api(tmp_path: Path) 
     client.post("/api/meowmba/intent", json={"intent": "tether_mode", "tethered": False})
     r_blk = client.post("/api/toto/distill/real-data", json={"epochs": 6, "safety_anchor_samples": 150})
     assert r_blk.status_code == 409
+
+
+def test_native_binary_cdr_and_mcap_v0_rosbag2_distillation(tmp_path: Path) -> None:
+    from rollm.toto import (
+        decode_ros2_cdr_by_type,
+        encode_float32_multiarray_cdr,
+        encode_imu_cdr,
+        encode_joint_state_cdr,
+        encode_odometry_cdr,
+        encode_twist_cdr,
+        load_rosbag2_mcap,
+        write_mcap_v0,
+    )
+
+    # 1. Verify binary CDR round-trip alignment for all 5 standard ROS 2 types
+    tw = decode_ros2_cdr_by_type("geometry_msgs/msg/Twist", encode_twist_cdr(0.45, -0.35))
+    assert tw is not None and abs(tw["linear_x"] - 0.45) < 1e-6 and abs(tw["angular_z"] + 0.35) < 1e-6
+
+    imu = decode_ros2_cdr_by_type("sensor_msgs/msg/Imu", encode_imu_cdr(roll_deg=6.0, pitch_deg=-4.0, yaw_rate=0.25))
+    assert imu is not None and abs(imu["roll_deg"] - 6.0) < 0.2 and abs(imu["yaw_rate"] - 0.25) < 1e-5
+
+    odom = decode_ros2_cdr_by_type("nav_msgs/msg/Odometry", encode_odometry_cdr(1.2, 2.3, 0.5, 0.3, 0.15))
+    assert odom is not None and abs(odom["vx"] - 0.3) < 1e-6 and abs(odom["wz"] - 0.15) < 1e-6
+
+    v14_names = ["j0_yaw", "j1_shoulder", "j2_elbow", "j3_wrist", "j4_tilt", "j5_roll"]
+    js = decode_ros2_cdr_by_type("sensor_msgs/msg/JointState", encode_joint_state_cdr(v14_names, [10.0, -15.0, 20.0, 5.0, -12.0, 90.0]))
+    assert js is not None and abs(js["position_deg"][5] - 90.0) < 0.05
+
+    flat_tof = [2.2] * 56 + [0.30] * 8
+    ma = decode_ros2_cdr_by_type("std_msgs/msg/Float32MultiArray", encode_float32_multiarray_cdr(flat_tof))
+    assert ma is not None and len(ma["tof_8x8"]) == 8 and abs(ma["tof_8x8"][7][0] - 0.30) < 1e-4
+
+    # 2. Build a real binary-CDR ROS 2 `.mcap` bag and verify ingestion + distillation
+    channels = [
+        (1, "/toto/tof_8x8", "std_msgs/msg/Float32MultiArray"),
+        (2, "/imu/data", "sensor_msgs/msg/Imu"),
+        (3, "/odom", "nav_msgs/msg/Odometry"),
+        (4, "/v14/joint_states", "sensor_msgs/msg/JointState"),
+        (5, "/v14/joint_commands", "sensor_msgs/msg/JointState"),
+        (6, "/cmd_vel", "geometry_msgs/msg/Twist"),
+    ]
+    msgs = []
+    ts0 = 1_700_000_000_000_000_000
+    for i in range(16):
+        t = ts0 + i * 50_000_000
+        msgs.append((1, t, encode_float32_multiarray_cdr(flat_tof)))
+        msgs.append((2, t + 1_000_000, encode_imu_cdr(roll_deg=1.5, pitch_deg=-1.0, yaw_rate=0.1)))
+        msgs.append((3, t + 2_000_000, encode_odometry_cdr(0.1 * i, 0.0, 0.0, 0.3, 0.05)))
+        msgs.append((4, t + 3_000_000, encode_joint_state_cdr(v14_names, [0.0, -15.0, 18.0, 0.0, -10.0, 0.0])))
+        msgs.append((5, t + 4_000_000, encode_joint_state_cdr(v14_names, [2.0, -15.0, 18.0, 0.0, -11.0, 0.0])))
+        msgs.append((6, t + 5_000_000, encode_twist_cdr(0.4, 0.08)))
+
+    mcap_path = tmp_path / "toto_real_cdr.mcap"
+    mcap_path.write_bytes(write_mcap_v0(channels, msgs))
+    mcap_samples = load_rosbag2_mcap(mcap_path)
+    assert len(mcap_samples) == 16
+
+    # Also build a binary-CDR `.db3` bag and distill both together
+    db3_path = tmp_path / "toto_real_cdr.db3"
+    conn = sqlite3.connect(str(db3_path))
+    conn.executescript(
+        "CREATE TABLE topics (id INTEGER PRIMARY KEY, name TEXT, type TEXT, serialization_format TEXT);"
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, topic_id INTEGER, timestamp INTEGER, data BLOB);"
+    )
+    for cid, topic, schema in channels:
+        conn.execute("INSERT INTO topics VALUES (?, ?, ?, 'cdr')", (cid, topic, schema))
+    for cid, t, blob in msgs:
+        conn.execute("INSERT INTO messages (topic_id, timestamp, data) VALUES (?, ?, ?)", (cid, t, blob))
+    conn.commit()
+    conn.close()
+
+    model = TotoMotionModel()
+    stats = distill_toto_from_real_data(
+        model=model,
+        input_paths=[tmp_path],
+        cfg=TotoHardwareConfig(orin_ram_gb=8),
+        safety_anchor_samples=300,
+        epochs=10,
+    )
+    assert stats["real_sources"]["rosbag2_mcap"] == 16
+    assert stats["real_sources"]["rosbag2_db3"] == 16
+    assert stats["after_val_mse"] < stats["before_val_mse"]
+
