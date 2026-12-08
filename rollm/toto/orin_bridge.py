@@ -1,7 +1,8 @@
-"""Toto Jetson Orin (:8448) FastAPI Bridge matching TotoRobotBridge.kt protocol."""
+"""Toto Jetson Orin (:8448 / :8449 sidecar) FastAPI Bridge matching TotoRobotBridge.kt protocol."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional
@@ -11,12 +12,13 @@ from pydantic import BaseModel, Field
 
 from rollm.chatbot.engine import ROLLMChatbotEngine
 from rollm.toto.config import TotoHardwareConfig, V14_PARK_POSE_DEG, V14_PRESETS_DEG
+from rollm.toto.hardware_drivers import TotoHardwareBus
+from rollm.toto.rosbag_distiller import ShadowLogRecorder, distill_toto_from_real_data
 from rollm.toto.shadow_arbiter import NeuralMode, TotoShadowArbiter
 from rollm.toto.system2_backend import System2BackendClient
 from rollm.toto.toto_motion_model import (
     TotoMotionModel,
     distill_toto_motion_model,
-    extract_toto_motion_features,
 )
 from rollm.toto.toto_safety_guard import TotoSafetyGuard
 
@@ -63,8 +65,15 @@ class ModePayload(BaseModel):
     mode: str = Field(..., pattern="^(LEGACY|SHADOW|NEURAL)$")
 
 
+class RealDataDistillPayload(BaseModel):
+    input_paths: List[str] = Field(default_factory=list)
+    epochs: int = Field(default=20, ge=4, le=80)
+    safety_anchor_samples: int = Field(default=600, ge=100, le=3000)
+    export_torchscript: bool = True
+
+
 class TotoOrinRuntime:
-    """Stateful Toto Orin runtime coupling ROLLM's sub-ms TotoMotionModel + SafetyGuard to :8448."""
+    """Stateful Toto Orin runtime coupling ROLLM's sub-ms TotoMotionModel, SafetyGuard, and Hardware Bus."""
 
     def __init__(
         self,
@@ -72,11 +81,22 @@ class TotoOrinRuntime:
         hw_cfg: Optional[TotoHardwareConfig] = None,
         initial_mode: NeuralMode = NeuralMode.SHADOW,
         distill_on_init: bool = True,
+        sts_port: str = "/dev/ttyUSB0",
+        enable_hardware: bool = False,
+        upstream_url: Optional[str] = None,
+        upstream_token: str = "",
+        record_shadow_logs: bool = True,
     ) -> None:
-        self.hw = hw_cfg or TotoHardwareConfig()
+        self.hw = hw_cfg or TotoHardwareConfig(orin_ram_gb=8)
         self.rollm = rollm_engine or ROLLMChatbotEngine()
         if self.rollm.model is None:
             self.rollm.initialize()
+
+        self.recordings_dir = self.rollm.state_dir / "toto_recordings"
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        self.record_shadow_logs = record_shadow_logs
+        self.shadow_recorder = ShadowLogRecorder(self.recordings_dir / "shadow_log.jsonl")
+        self.puppets_file = self.recordings_dir / "puppets.json"
 
         self.motion_model = TotoMotionModel()
         self.distill_stats: Dict[str, Any] = {}
@@ -93,6 +113,14 @@ class TotoOrinRuntime:
             safety_guard=self.safety_guard,
             cfg=self.hw,
             initial_mode=initial_mode,
+        )
+        self.hardware = TotoHardwareBus(
+            bus=self.rollm.bus,
+            cfg=self.hw,
+            sts_port=sts_port,
+            enable_hardware=enable_hardware,
+            upstream_url=upstream_url,
+            upstream_token=upstream_token,
         )
         self.system2_client = System2BackendClient(orin_ram_gb=self.hw.orin_ram_gb)
 
@@ -147,11 +175,15 @@ class TotoOrinRuntime:
 
     def handle_intent(self, body: Dict[str, Any]) -> Dict[str, Any]:
         intent = str(body.get("intent", "")).strip().lower()
+        if self.hardware.proxy.enabled:
+            self.hardware.proxy.forward_post("/api/meowmba/intent", body)
+
         if intent == "tether_mode":
             self.tethered = bool(body.get("tethered", True))
             if self.tethered:
                 self.cur_base = [0.0, 0.0]
                 self.motion_phase = "idle"
+                self.hardware.apply_verified_command([0.0, 0.0], self.cur_v14_deg, is_e_stop=False)
             return {"ok": True, "tethered": self.tethered, "reason": "Wheel tether updated"}
 
         if intent == "dock_phone":
@@ -164,6 +196,7 @@ class TotoOrinRuntime:
             self.mounted = False
             self.cur_v14_preset = "park"
             self.target_v14_deg = list(V14_PARK_POSE_DEG)
+            self.hardware.sts3250.park()
             return {"ok": True, "mounted": False, "v14_preset": "park"}
 
         if intent == "tracking_mode":
@@ -195,7 +228,9 @@ class TotoOrinRuntime:
                 "target_v14_deg": list(self.target_v14_deg),
             }
             self.recorded_puppets.setdefault(name, []).append(sample)
-            # Log LeRobot puppet gesture directly into ROLLM replay buffer!
+            self.puppets_file.write_text(
+                json.dumps(self.recorded_puppets, indent=2), encoding="utf-8"
+            )
             self.rollm.replay.add_text_experience(
                 prompt=f"v14 puppet gesture {name}",
                 response=f"V14 joints {self.cur_v14_deg}",
@@ -233,6 +268,7 @@ class TotoOrinRuntime:
         goal_bearing = float(payload.vision.get("goal_bearing_rad", 0.0))
 
         lease_active = (time.time() <= self.lease_expires_at) or (goal_dist == 0.0)
+        prev_v14 = list(self.cur_v14_deg)
         tick = self.arbiter.step(
             tof_8x8=self.last_tof_8x8,
             imu_tilt_deg=imu_tilt,
@@ -258,12 +294,42 @@ class TotoOrinRuntime:
         saf = tick["safety"]
         self.cur_base = list(saf["base_cmd"])
         self.cur_v14_deg = list(saf["v14_joint_cmd_deg"])
+        v14_delta = [self.cur_v14_deg[i] - prev_v14[i] for i in range(6)]
+
+        # Dispatch verified output to ROS 2 + Feetech STS3250 (dry-run unless --enable-hardware)
+        hw_out = self.hardware.apply_verified_command(
+            base_cmd=self.cur_base,
+            v14_angles_deg=self.cur_v14_deg,
+            is_e_stop=(saf["status"] == "e_stop"),
+        )
+
+        # Log live frame to shadow_log.jsonl for real-data distillation
+        if self.record_shadow_logs:
+            self.shadow_recorder.record_frame(
+                tof_8x8=self.last_tof_8x8,
+                imu_tilt_deg=imu_tilt,
+                imu_yaw_rate=imu_yr,
+                goal_dist_m=goal_dist,
+                goal_bearing_rad=goal_bearing,
+                cur_base=self.cur_base,
+                face_err_x=face_x,
+                face_err_y=face_y,
+                face_visible=face_vis,
+                cur_v14_deg=prev_v14,
+                target_v14_deg=self.target_v14_deg,
+                executed_base=self.cur_base,
+                executed_v14_delta_deg=v14_delta,
+                tethered=self.tethered,
+                mounted=self.mounted,
+                source=f"toto_{tick['mode'].lower()}",
+            )
 
         return {
             "ok": True,
             "sequence": payload.sequence,
             "screen_guard": {"brake_active": brake or saf["status"] == "e_stop"},
             "arbiter": tick,
+            "hardware": hw_out,
         }
 
     def handle_control(self, payload: ControlPayload) -> Dict[str, Any]:
@@ -271,6 +337,7 @@ class TotoOrinRuntime:
             self.cur_base = [0.0, 0.0]
             self.motion_phase = "idle"
             self.lease_expires_at = 0.0
+            self.hardware.apply_verified_command([0.0, 0.0], self.cur_v14_deg, is_e_stop=False)
             return {
                 "ok": True,
                 "session_id": payload.session_id,
@@ -280,8 +347,9 @@ class TotoOrinRuntime:
                 "reason": "Motion canceled",
             }
 
-        # Kinect tilt works even when wheels are tethered (matching TotoTetherControl.kt!)
         if payload.action.startswith("tilt_"):
+            if self.hardware.proxy.enabled:
+                self.hardware.proxy.forward_post("/api/meowmba/control", payload.model_dump())
             return {
                 "ok": True,
                 "session_id": payload.session_id,
@@ -291,7 +359,6 @@ class TotoOrinRuntime:
                 "reason": f"Kinect tilt executed: {payload.action}",
             }
 
-        # Map manual hold command to proposed base velocity and filter through TotoSafetyGuard
         action_map = {
             "forward": [0.45, 0.0],
             "back": [-0.35, 0.0],
@@ -313,6 +380,9 @@ class TotoOrinRuntime:
         )
         self.cur_base = list(saf.base_cmd)
         self.motion_phase = "active" if any(abs(v) > 1e-3 for v in self.cur_base) else "idle"
+        self.hardware.apply_verified_command(
+            self.cur_base, self.cur_v14_deg, is_e_stop=(saf.status == "e_stop")
+        )
         return {
             "ok": not self.tethered and saf.status != "e_stop",
             "session_id": payload.session_id,
@@ -327,6 +397,7 @@ class TotoOrinRuntime:
         self.cur_base = [0.0, 0.0]
         self.motion_phase = "idle"
         self.lease_expires_at = 0.0
+        self.hardware.apply_verified_command([0.0, 0.0], self.cur_v14_deg, is_e_stop=True)
         return {"ok": True, "motion_phase": "idle", "reason": "STOP accepted by Toto ROLLM controller"}
 
     def run_docked_sleep_training(self, steps: int = 12) -> Dict[str, Any]:
@@ -349,6 +420,39 @@ class TotoOrinRuntime:
             "divergence": self.arbiter.divergence_report().to_dict(),
         }
 
+    def run_real_data_distillation(
+        self,
+        extra_paths: Optional[List[str]] = None,
+        epochs: int = 20,
+        safety_anchor_samples: int = 600,
+        export_torchscript: bool = True,
+    ) -> Dict[str, Any]:
+        """Distill real rosbag2 (.db3), shadow_log.jsonl, and LeRobot puppets while tethered."""
+        if not self.tethered or self.motion_phase != "idle":
+            return {
+                "ok": False,
+                "blocked": True,
+                "reason": "Refused real-data distillation while untethered or moving. Lock Wheel Tether first.",
+            }
+        paths: List[Path] = [self.recordings_dir]
+        for p in extra_paths or []:
+            paths.append(Path(p))
+        ts_path = (
+            self.rollm.state_dir / "toto_motion_orin_nano.pt"
+            if export_torchscript
+            else None
+        )
+        stats = distill_toto_from_real_data(
+            model=self.motion_model,
+            input_paths=paths,
+            cfg=self.hw,
+            safety_anchor_samples=safety_anchor_samples,
+            epochs=epochs,
+            export_torchscript_path=ts_path,
+        )
+        self.distill_stats = stats
+        return {"ok": True, "blocked": False, "distill": stats}
+
     def status(self) -> Dict[str, Any]:
         return {
             "tethered": self.tethered,
@@ -365,18 +469,28 @@ class TotoOrinRuntime:
             "safety_stats": self.safety_guard.stats(),
             "distill_stats": self.distill_stats,
             "system2_backend": self.system2_client.status(),
+            "hardware": self.hardware.status(),
+            "shadow_log_frames": self.shadow_recorder.frames_recorded,
             "recorded_puppets": {k: len(v) for k, v in self.recorded_puppets.items()},
         }
 
 
 def create_toto_app(runtime: Optional[TotoOrinRuntime] = None) -> FastAPI:
-    app = FastAPI(title="Toto Jetson Orin Bridge + ROLLM", version="0.1.0")
+    app = FastAPI(title="Toto Jetson Orin Bridge + ROLLM", version="0.2.0")
     rt = runtime or TotoOrinRuntime()
     app.state.toto = rt
 
     @app.get("/api/toto/rollm/status")
     def toto_status() -> Dict[str, Any]:
         return rt.status()
+
+    @app.get("/api/toto/hardware/status")
+    def hardware_status() -> Dict[str, Any]:
+        return {
+            "hardware": rt.hardware.status(),
+            "shadow_log_path": str(rt.shadow_recorder.log_path),
+            "shadow_log_frames": rt.shadow_recorder.frames_recorded,
+        }
 
     @app.post("/api/toto/rollm/mode")
     def set_mode(req: ModePayload) -> Dict[str, Any]:
@@ -386,6 +500,18 @@ def create_toto_app(runtime: Optional[TotoOrinRuntime] = None) -> FastAPI:
     @app.post("/api/toto/rollm/sleep-train")
     def sleep_train(steps: int = 12) -> Dict[str, Any]:
         res = rt.run_docked_sleep_training(steps=steps)
+        if res.get("blocked"):
+            raise HTTPException(status_code=409, detail=res["reason"])
+        return res
+
+    @app.post("/api/toto/distill/real-data")
+    def distill_real(req: RealDataDistillPayload) -> Dict[str, Any]:
+        res = rt.run_real_data_distillation(
+            extra_paths=req.input_paths,
+            epochs=req.epochs,
+            safety_anchor_samples=req.safety_anchor_samples,
+            export_torchscript=req.export_torchscript,
+        )
         if res.get("blocked"):
             raise HTTPException(status_code=409, detail=res["reason"])
         return res

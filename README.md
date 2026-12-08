@@ -90,8 +90,14 @@ python3 -m rollm chat
 # Or run an end-to-end terminal showcase (VLA + Vision + Self-Heal + EWC-LoRA)
 python3 -m rollm demo
 
-# Launch the Toto Jetson Orin :8448 Bridge (SHADOW mode default, V14 STS3250 + VL53L5CX 8x8 ToF)
-python3 -m rollm toto-serve --port 8448 --orin-ram 64 --mode SHADOW
+# Launch the Toto Jetson Orin Nano 8GB Sidecar Bridge (SHADOW mode, dry-run hardware by default)
+./scripts/orin_nano_8gb_launch.sh
+
+# Or launch manually with live ROS 2 rclpy + Feetech STS3250 serial bus
+python3 -m rollm toto-serve --port 8449 --orin-ram 8 --mode SHADOW --upstream-toto http://127.0.0.1:8448 --sts-port /dev/ttyUSB0 --enable-hardware
+
+# Distill TotoMotionModel from real ROS 2 rosbag2 (.db3), shadow logs (.jsonl), and LeRobot puppets (.json)
+python3 -m rollm toto-distill --input .rollm_state/toto_recordings /path/to/toto_rosbag.db3 --out-ts .rollm_state/toto_motion_orin_nano.pt
 ```
 
 ### Toto Robot Integration (`rollm/toto/`) & Qwen 4 / Qwen 3.5 Edge Profiles

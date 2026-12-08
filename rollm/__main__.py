@@ -40,11 +40,21 @@ def main() -> None:
 
     sub.add_parser("evolve", help="Run NVIDIA Eureka-inspired simulation skill evolution")
     sub.add_parser("safety-test", help="Stress-test the 6-layer MovementSafetyGuard (CBF + E-STOP)")
-    p_toto = sub.add_parser("toto-serve", help="Launch Toto Jetson Orin :8448 Bridge + ROLLM")
+    p_toto = sub.add_parser("toto-serve", help="Launch Toto Jetson Orin Bridge + ROLLM")
     p_toto.add_argument("--host", default="0.0.0.0")
     p_toto.add_argument("--port", type=int, default=8448)
-    p_toto.add_argument("--orin-ram", type=int, default=16, help="Jetson Orin RAM in GB (8, 16, or 64)")
+    p_toto.add_argument("--orin-ram", type=int, default=8, help="Jetson Orin RAM in GB (8, 16, or 64)")
     p_toto.add_argument("--mode", default="SHADOW", choices=["LEGACY", "SHADOW", "NEURAL"])
+    p_toto.add_argument("--sts-port", default="/dev/ttyUSB0", help="Feetech STS3250 serial device")
+    p_toto.add_argument("--upstream-toto", default="", help="Optional existing Toto :8448 URL for sidecar proxy mode")
+    p_toto.add_argument("--enable-hardware", action="store_true", help="Energize live rclpy + STS3250 serial bus (default: dry-run)")
+
+    p_dist = sub.add_parser("toto-distill", help="Distill TotoMotionModel from rosbag2 (.db3), shadow JSONL, and LeRobot puppets")
+    p_dist.add_argument("--input", nargs="+", required=True, help="One or more paths to .db3, .jsonl, .json, or recording directories")
+    p_dist.add_argument("--epochs", type=int, default=24)
+    p_dist.add_argument("--safety-anchors", type=int, default=800)
+    p_dist.add_argument("--out-ts", default=".rollm_state/toto_motion_orin_nano.pt", help="Output TorchScript path")
+
     sub.add_parser("demo", help="Run full end-to-end verification showcase in terminal")
 
     args = parser.parse_args()
@@ -59,9 +69,29 @@ def main() -> None:
         from rollm.toto import NeuralMode, TotoHardwareConfig, TotoOrinRuntime, create_toto_app
 
         hw = TotoHardwareConfig(orin_port=args.port, orin_ram_gb=args.orin_ram)
-        rt = TotoOrinRuntime(hw_cfg=hw, initial_mode=NeuralMode(args.mode))
+        rt = TotoOrinRuntime(
+            hw_cfg=hw,
+            initial_mode=NeuralMode(args.mode),
+            sts_port=args.sts_port,
+            enable_hardware=args.enable_hardware,
+            upstream_url=args.upstream_toto or None,
+        )
         app = create_toto_app(runtime=rt)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    elif cmd == "toto-distill":
+        from pathlib import Path
+        from rollm.toto import TotoHardwareConfig, TotoMotionModel, distill_toto_from_real_data
+
+        model = TotoMotionModel()
+        stats = distill_toto_from_real_data(
+            model=model,
+            input_paths=[Path(p) for p in args.input],
+            cfg=TotoHardwareConfig(orin_ram_gb=8),
+            safety_anchor_samples=args.safety_anchors,
+            epochs=args.epochs,
+            export_torchscript_path=Path(args.out_ts),
+        )
+        print(json.dumps(stats, indent=2))
     elif cmd == "pretrain":
         eng = ROLLMChatbotEngine()
         _, info = eng.trainer.bootstrap_pretrain(eng.sim, steps=args.steps)
